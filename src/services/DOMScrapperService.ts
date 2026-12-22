@@ -12,41 +12,38 @@ const DOMScrapperService = {
         try {
             const hiddenAppointmentId = await waitForElement('#hdnTurnoId') as HTMLInputElement;
             const pageText = document.body.innerText.toLowerCase();
-            if (!pageText.includes("turno confirmado")) return;
+            const isConfirmedNow = pageText.includes("turno confirmado");
+            // DASPU shows this notice when the email link is opened for an appointment it can no longer confirm,
+            // typically one that is already confirmed (see DECISIONS.md D-002).
+            const wasAlreadyConfirmed = pageText.includes("no se encuentra en el estado correcto");
+            if (!isConfirmedNow && !wasAlreadyConfirmed) return;
 
             const appointmentId = hiddenAppointmentId.value || url.match(/Turn\/TurnConfirmation\/(\d+)/)?.[1];
             if (!appointmentId) {
                 console.warn("Extension: Could not extract turnoId from page or URL.");
                 return;
             }
+            const turnoId = parseInt(appointmentId);
 
             const normalizedPageText = pageText.replace(/\s+/g, ' ').toUpperCase();
 
             const result = await chrome.storage.local.get({ turnos: [] }) as { turnos: Appointment[] };
             const storedAppointments = [...result.turnos];
+            if (storedAppointments.some(appointment => appointment.turnoId === turnoId)) return;
 
-            for (let i = storedAppointments.length - 1; i >= 0; i--) {
-                if (storedAppointments[i].estado !== AppointmentStates.Pending) continue;
-
-                const storedService = storedAppointments[i].servicio.replace(/\s+/g, ' ').toUpperCase();
-                const storedProvider = storedAppointments[i].prestador.replace(/\s+/g, ' ').toUpperCase();
-                const { date, time } = getDestructuredLocalDateTime(storedAppointments[i].fechaTurnoUTC);
-
-                const serviceMatches = normalizedPageText.includes(storedService);
-                const providerMatches = normalizedPageText.includes(storedProvider);
-                const dateMatches = date && normalizedPageText.includes(date);
-                const timeMatches = time && normalizedPageText.includes(time);
-
-                if (serviceMatches && providerMatches && dateMatches && timeMatches) {
-                    storedAppointments[i].estado = AppointmentStates.Confirmed;
-                    storedAppointments[i].fechaUltimaModificacionUTC = new Date().toISOString();
-                    storedAppointments[i].turnoId = parseInt(appointmentId);
+            const pendingIndex = findMatchingPendingAppointmentIndex(storedAppointments, normalizedPageText);
+            if (pendingIndex !== -1) {
+                // On the "already confirmed" notice we leave the pending record untouched (see DECISIONS.md D-002).
+                if (isConfirmedNow) {
+                    storedAppointments[pendingIndex].estado = AppointmentStates.Confirmed;
+                    storedAppointments[pendingIndex].fechaUltimaModificacionUTC = new Date().toISOString();
+                    storedAppointments[pendingIndex].turnoId = turnoId;
                     chrome.storage.local.set({ turnos: storedAppointments });
-                    return;
                 }
+                return;
             }
 
-            console.warn("Extension: Success screen detected, but normalized data did not match any pending record.");
+            await addConfirmedAppointmentFromPage(turnoId, storedAppointments);
         } catch {
             console.warn("Extension: Timeout waiting for confirmation in the DOM.");
         }
@@ -189,6 +186,58 @@ const waitForElement = async (selector: string, timeout: number = 5000): Promise
 };
 
 // ==========================================
+// CONFIRMATION PAGE
+// ==========================================
+
+const findMatchingPendingAppointmentIndex = (appointments: Appointment[], normalizedPageText: string): number => {
+    for (let i = appointments.length - 1; i >= 0; i--) {
+        if (appointments[i].estado !== AppointmentStates.Pending) continue;
+
+        const storedService = appointments[i].servicio.replace(/\s+/g, ' ').toUpperCase();
+        const storedProvider = appointments[i].prestador.replace(/\s+/g, ' ').toUpperCase();
+        const { date, time } = getDestructuredLocalDateTime(appointments[i].fechaTurnoUTC);
+
+        const serviceMatches = normalizedPageText.includes(storedService);
+        const providerMatches = normalizedPageText.includes(storedProvider);
+        const dateMatches = date && normalizedPageText.includes(date);
+        const timeMatches = time && normalizedPageText.includes(time);
+
+        if (serviceMatches && providerMatches && dateMatches && timeMatches) return i;
+    }
+    return -1;
+}
+
+const addConfirmedAppointmentFromPage = async (turnoId: number, storedAppointments: Appointment[]): Promise<void> => {
+    const fields = getLabeledValues(document.getElementById('TurnConfirmation') ?? document.body);
+
+    // Only appointments of patients this extension already knows are added (see DECISIONS.md D-001).
+    const fichaPacienteId = await PatientService.findPatientRecordIdByDocumentNumber(fields['DNI'] ?? '');
+    if (fichaPacienteId === null) {
+        console.warn("Extension: Confirmation page patient does not match any stored patient record.");
+        return;
+    }
+
+    const now = new Date().toISOString();
+    const appointment: Appointment = {
+        id: crypto.randomUUID(),
+        fechaCreacionTurnoUTC: now,
+        fechaUltimaModificacionUTC: now,
+        fechaTurnoUTC: parseLocalDateTimeToISO(fields['Fecha'] ?? ''),
+        email: fields['E-mail'] || 'No especificado',
+        celular: fields['Cel'] ?? '',
+        servicio: fields['Servicio'] ?? '',
+        prestador: fields['Profesional'] ?? '',
+        ubicacion: fields['Ubicación'] ?? '',
+        observaciones: '',
+        estado: AppointmentStates.Confirmed,
+        fichaPacienteId,
+        turnoId,
+    };
+
+    chrome.storage.local.set({ turnos: [...storedAppointments, appointment] });
+}
+
+// ==========================================
 // AUTOCOMPLETE
 // ==========================================
 
@@ -292,6 +341,18 @@ const getSelectValue = (id: string): string => {
 
 const getElementText = (id: string): string => {
     return (document.getElementById(id) as HTMLElement | null)?.innerText.trim() ?? '';
+}
+
+/**
+ * Reads "Label: <strong>value</strong>" pairs, keyed by label without the colon (e.g. { DNI: "012345678" }).
+ */
+const getLabeledValues = (root: Element): Record<string, string> => {
+    const values: Record<string, string> = {};
+    root.querySelectorAll('strong').forEach(strong => {
+        const label = strong.previousSibling?.textContent?.trim().replace(/:$/, '');
+        if (label) values[label] = strong.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    });
+    return values;
 }
 
 const setInputAndDispatch = (id: string, value: string | undefined | null) => {
