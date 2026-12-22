@@ -2,8 +2,13 @@
   "manifest_version": 3,
   "name": "Mis Turnos - DASPU",
   "version": "1.0",
-  "permissions": ["storage", "identity"],
-  "host_permissions": ["https://turnos.daspu.com.ar/*"],
+  "permissions": [
+    "storage",
+    "identity"
+  ],
+  "host_permissions": [
+    "https://turnos.daspu.com.ar/*"
+  ],
   "oauth2": {
     "client_id": "476337446556-m3emkf14dpsff669i56qiuj55ja755qh.apps.googleusercontent.com",
     "scopes": [
@@ -21,9 +26,17 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://turnos.daspu.com.ar/*"],
-      "js": ["src/content/content.ts"],
+      "matches": [
+        "https://turnos.daspu.com.ar/*"
+      ],
+      "js": [
+        "src/content/content.ts"
+      ],
       "run_at": "document_end"
     }
-  ]
+  ],
+  "background": {
+    "service_worker": "src/background/background.ts",
+    "type": "module"
+  }
 }
